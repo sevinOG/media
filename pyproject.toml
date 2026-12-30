@@ -1,0 +1,35 @@
+[project]
+name = "waerhouse-media"
+version = "1.0.0"
+description = "Standalone Media Studio app, local ffmpeg video/audio editor, and Waerhouse extension"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.10",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.8", "PySide6-Addons>=6.8"]
+dev = ["pytest>=8.0", "pytest-qt>=4.4"]
+
+[project.scripts]
+media-server = "media_app.server:main"
+media-gui = "media_app.ui.standalone_window:main"
+
+[project.entry-points."waerhouse.extensions"]
+media = "media_app.waerhouse_ext:get_extension"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["media_app*"]
+
+[tool.setuptools.package-data]
+media_app = ["mobile_web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+qt_api = "pyside6"

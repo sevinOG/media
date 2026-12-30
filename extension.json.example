@@ -1,0 +1,26 @@
+{
+  "id": "media",
+  "label": "Media",
+  "icon_svg": "<rect x=\"3\" y=\"5\" width=\"18\" height=\"14\" rx=\"2\"/><path d=\"M10 9l5 3-5 3z\"/>",
+  "base_url": "http://127.0.0.1:18422",
+  "health_path": "/api/v1/health",
+  "api_prefix": "/api/v1/media-lib",
+  "mobile_module": "media.js",
+  "mobile_css": "media.css",
+  "mobile_dir": "media_app/mobile_web",
+  "nav_order": 45,
+  "description": "Standalone local Media Studio: library, ffmpeg render jobs, EDL review, and agent video tools.",
+  "standalone": {
+    "launch": [
+      "{pythonw}",
+      "{dir}/launch_media.pyw"
+    ],
+    "cwd": "{dir}",
+    "detect": [
+      "{dir}/launch_media.pyw"
+    ],
+    "repo": "sevinOG/media",
+    "private": false,
+    "installer": "github"
+  }
+}
