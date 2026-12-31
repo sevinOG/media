@@ -182,3 +182,40 @@ async def _run_chat_attachments_and_tool_schemas_check(tmp_path, synthetic_video
 
 def test_tool_schemas_and_chat_attachments_video_edit(tmp_path, synthetic_video):
     asyncio.run(_run_chat_attachments_and_tool_schemas_check(tmp_path, synthetic_video))
+
+
+async def _run_range_and_filters_check(tmp_path, synthetic_video):
+    store = MediaStore(root=tmp_path / "media_range", auto_migrate=False)
+    server = MediaServer(store=store, host="127.0.0.1", port=0)
+    await server.start()
+    try:
+        rec = server.library.import_file(synthetic_video, name="job_demo_combined.mp4", kind="render", source_room_id="room_42")
+        item_id = rec["id"]
+        base = server.base_url
+        async with aiohttp.ClientSession() as sess:
+            # Video filter matches kind="render" and room_id filter matches source_room_id
+            async with sess.get(f"{base}/api/v1/media-lib/items?kind=video&room_id=room_42") as r:
+                assert r.status == 200
+                items = (await r.json())["items"]
+                assert [it["id"] for it in items] == [item_id]
+
+            # HTTP Range request returns 206 Partial Content with Content-Range & video/mp4
+            async with sess.get(f"{base}/api/v1/media-lib/items/{item_id}/file", headers={"Range": "bytes=0-1023"}) as r:
+                assert r.status == 206
+                assert r.headers.get("Accept-Ranges") == "bytes"
+                assert "bytes 0-1023/" in (r.headers.get("Content-Range") or "")
+                assert "video/mp4" in (r.headers.get("Content-Type") or "")
+                chunk = await r.read()
+                assert len(chunk) == 1024
+
+            # Thumbnail returns valid JPEG bytes
+            async with sess.get(f"{base}/api/v1/media-lib/items/{item_id}/thumb") as r:
+                assert r.status == 200
+                thumb_bytes = await r.read()
+                assert thumb_bytes[:2] == b"\xff\xd8"
+    finally:
+        await server.stop()
+
+
+def test_media_server_range_and_video_filter(tmp_path, synthetic_video):
+    asyncio.run(_run_range_and_filters_check(tmp_path, synthetic_video))
