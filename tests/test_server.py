@@ -66,3 +66,119 @@ async def _run_server_checks(tmp_path, synthetic_video):
 
 def test_media_server_endpoints(tmp_path, synthetic_video):
     asyncio.run(_run_server_checks(tmp_path, synthetic_video))
+
+
+async def _run_chat_attachments_and_tool_schemas_check(tmp_path, synthetic_video):
+    store = MediaStore(root=tmp_path / "media_data", auto_migrate=False)
+    server = MediaServer(store=store, host="127.0.0.1", port=0)
+    await server.start()
+    try:
+        base = server.base_url
+        # Simulate two extensionless Waerhouse chat media blobs (<WAERHOUSE_HOME>/media/<id>)
+        wh_media = tmp_path / "wh_media"
+        wh_media.mkdir(parents=True, exist_ok=True)
+        blob1 = wh_media / "c52cec88058a"
+        blob2 = wh_media / "50504e699f64"
+        raw_bytes = synthetic_video.read_bytes()
+        blob1.write_bytes(raw_bytes)
+        blob2.write_bytes(raw_bytes)
+        room_media = [
+            {
+                "id": "c52cec88058a",
+                "name": "clip1.mp4",
+                "kind": "video",
+                "mime": "video/mp4",
+                "path": str(blob1),
+                "size_bytes": len(raw_bytes),
+                "speaker_name": "User",
+                "ts": "2026-12-31T01:19:00Z",
+                "source": "chat",
+            },
+            {
+                "id": "50504e699f64",
+                "name": "clip2.mp4",
+                "kind": "video",
+                "mime": "video/mp4",
+                "path": str(blob2),
+                "size_bytes": len(raw_bytes),
+                "speaker_name": "User",
+                "ts": "2026-12-31T01:19:10Z",
+                "source": "chat",
+            },
+        ]
+
+        async with aiohttp.ClientSession() as sess:
+            # 1. GET /api/v1/media-lib/tools exposes full non-empty parameter schemas
+            async with sess.get(f"{base}/api/v1/media-lib/tools") as r:
+                assert r.status == 200
+                data = await r.json()
+                specs = {t["name"]: t for t in data["tools"]}
+                assert "media_probe" in specs
+                assert "media_id" in specs["media_probe"]["parameters"]["properties"]
+                assert "video_edit" in specs
+                assert "inputs" in specs["video_edit"]["parameters"]["properties"]
+                assert "ops" in specs["video_edit"]["parameters"]["properties"]
+
+            # 2. media_list surfaces chat attachments even when the Media Library is empty
+            async with sess.post(
+                f"{base}/api/v1/media-lib/tools/media_list",
+                json={"arguments": {}, "room_id": "room_1", "room_media": room_media},
+            ) as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ran"] is True
+                listed = json.loads(body["text"])["library"]
+                ids = [it["id"] for it in listed]
+                assert "c52cec88058a" in ids
+                assert "50504e699f64" in ids
+                assert all(it["source"] == "chat" for it in listed)
+
+            # 3. media_probe works on an extensionless chat attachment by media_id
+            async with sess.post(
+                f"{base}/api/v1/media-lib/tools/media_probe",
+                json={"arguments": {"media_id": "c52cec88058a"}, "room_id": "room_1", "room_media": room_media},
+            ) as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ran"] is True
+                probed = json.loads(body["text"])
+                assert probed.get("width", probed.get("w")) == 320
+
+            # 4. video_edit combines both extensionless chat attachments end-to-end
+            async with sess.post(
+                f"{base}/api/v1/media-lib/tools/video_edit",
+                json={
+                    "arguments": {
+                        "inputs": ["c52cec88058a", "50504e699f64"],
+                        "ops": [{"op": "concat", "transition": "cut"}],
+                        "output_name": "combined.mp4",
+                        "gpu": False,
+                    },
+                    "room_id": "room_1",
+                    "room_media": room_media,
+                },
+            ) as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ran"] is True
+                job_id = json.loads(body["text"])["job_id"]
+
+            # Wait for the concat job to complete and verify the rendered output exists
+            status_data = {}
+            for _ in range(100):
+                async with sess.post(
+                    f"{base}/api/v1/media-lib/tools/media_job_status",
+                    json={"arguments": {"job_id": job_id}},
+                ) as r:
+                    status_data = json.loads((await r.json())["text"])
+                if status_data.get("status") in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.1)
+            assert status_data.get("status") == "completed", status_data
+            assert status_data.get("output_media_id")
+    finally:
+        await server.stop()
+
+
+def test_tool_schemas_and_chat_attachments_video_edit(tmp_path, synthetic_video):
+    asyncio.run(_run_chat_attachments_and_tool_schemas_check(tmp_path, synthetic_video))
