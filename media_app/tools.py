@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import threading
 import urllib.error
 import urllib.request
@@ -25,14 +27,39 @@ MEDIA_EDITOR_TOOLS: tuple[str, ...] = (
     "video_qa_check",
 )
 
+_MIME_TO_EXT: dict[str, str] = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
 TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "media_list",
-        "description": "List available videos, audio clips, images, and contact sheets in the Media Studio library.",
+        "description": (
+            "List available videos, audio clips, images, and contact sheets in the Media Studio library "
+            "and chat attachments posted in the current room."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["all", "video", "audio", "image", "sheet"]},
+                "kind": {
+                    "type": "string",
+                    "enum": ["all", "video", "audio", "image", "sheet"],
+                    "description": "Filter by media kind (default: all).",
+                },
             },
         },
     },
@@ -42,18 +69,21 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "media_id": {"type": "string", "description": "Library media_id or filename"},
+                "media_id": {
+                    "type": "string",
+                    "description": "Library media_id, chat attachment media_id, filename, or file path.",
+                },
             },
             "required": ["media_id"],
         },
     },
     {
         "name": "video_contact_sheet",
-        "description": "Generate a JPEG contact sheet of timestamped frames from a video in the library.",
+        "description": "Generate a JPEG contact sheet of timestamped frames from a video in the library or chat.",
         "parameters": {
             "type": "object",
             "properties": {
-                "media_id": {"type": "string"},
+                "media_id": {"type": "string", "description": "Library or chat attachment media_id, filename, or path."},
                 "times": {"type": "array", "items": {"type": "number"}},
                 "center": {"type": "number"},
                 "n_frames": {"type": "integer", "default": 9},
@@ -68,7 +98,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "media_id": {"type": "string"},
+                "media_id": {"type": "string", "description": "Library or chat attachment media_id, filename, or path."},
                 "style": {"type": "string", "default": "generic"},
                 "target_len": {"type": "number", "default": 60.0},
                 "title": {"type": "string"},
@@ -79,12 +109,27 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "video_edit",
-        "description": "Submit a background ffmpeg video/audio edit job using a list of operations.",
+        "description": (
+            "Submit a background ffmpeg video/audio edit job using a list of operations "
+            "(supported ops: concat/splice/transition, trim/cut, speed, layout_9x16/reframe/crop, "
+            "audio/loudnorm/music, captions/text)."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
-                "inputs": {"type": "array", "items": {"type": "string"}},
-                "ops": {"type": "array", "items": {"type": "object"}},
+                "inputs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ordered list of library media_ids, chat attachment media_ids, filenames, or paths.",
+                },
+                "ops": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Ordered edit operations, e.g. [{'op': 'concat', 'transition': 'cut'}], "
+                        "{'op': 'trim', 'start': 0, 'end': 10}, {'op': 'speed', 'factor': 1.5}."
+                    ),
+                },
                 "output_name": {"type": "string", "default": "edited.mp4"},
                 "gpu": {"type": "boolean", "default": True},
             },
@@ -97,7 +142,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "clips": {"type": "array", "items": {"type": "string"}},
+                "clips": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of library or chat attachment media_ids, filenames, or paths.",
+                },
                 "title": {"type": "string", "default": "auto_edit"},
                 "style": {"type": "string", "default": "generic"},
                 "target_len": {"type": "number", "default": 60.0},
@@ -119,7 +168,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "job_id": {"type": "string"},
+                "job_id": {"type": "string", "description": "Optional job_id to inspect; omit to list recent jobs."},
             },
         },
     },
@@ -129,7 +178,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "media_id": {"type": "string"},
+                "media_id": {"type": "string", "description": "Library or chat attachment media_id, filename, or path."},
             },
             "required": ["media_id"],
         },
@@ -163,7 +212,66 @@ def get_media_services(
         return lib, runner
 
 
-def _resolve_media_path(ref: str, lib: MediaLibrary) -> Path:
+def _infer_ext(name: str, mime: str) -> str:
+    suffix = Path(str(name or "")).suffix.lower()
+    if suffix and len(suffix) <= 8 and suffix.startswith("."):
+        return suffix
+    base_mime = str(mime or "").split(";", 1)[0].strip().lower()
+    if base_mime in _MIME_TO_EXT:
+        return _MIME_TO_EXT[base_mime]
+    if base_mime.startswith("video/"):
+        return ".mp4"
+    if base_mime.startswith("audio/"):
+        return ".mp3"
+    if base_mime.startswith("image/"):
+        return ".png"
+    return ".bin"
+
+
+def _stage_chat_media(entry: dict[str, Any], lib: MediaLibrary) -> Path:
+    """Return a readable path with a proper media extension for a Waerhouse chat attachment.
+
+    Waerhouse stores chat media as extensionless blobs under <WAERHOUSE_HOME>/media/<id>.
+    This never modifies the original file; if it already has an extension, it is used directly,
+    otherwise a hardlink (or copy) with the proper extension is staged under work_dir/chat_refs/.
+    """
+    raw_path = str(entry.get("path") or "").strip()
+    if not raw_path:
+        raise FileNotFoundError(f"Chat media attachment has no path: {entry.get('id') or ''}")
+    src = Path(raw_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Chat media file not found: {src}")
+    if src.suffix:
+        return src
+    ext = _infer_ext(str(entry.get("name") or ""), str(entry.get("mime") or ""))
+    safe_id = "".join(ch for ch in str(entry.get("id") or src.name) if ch.isalnum() or ch in "_-") or "chat_media"
+    stage_dir = lib.work_dir / "chat_refs"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    dest = stage_dir / f"{safe_id}{ext}"
+    src_stat = src.stat()
+    if dest.is_file():
+        try:
+            d_stat = dest.stat()
+            if d_stat.st_size == src_stat.st_size and int(d_stat.st_mtime) == int(src_stat.st_mtime):
+                return dest
+        except OSError:
+            pass
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+    return dest
+
+
+def _resolve_media_path(
+    ref: str,
+    lib: MediaLibrary,
+    room_media: list[dict[str, Any]] | None = None,
+) -> Path:
     key = str(ref or "").strip()
     if not key:
         raise ValueError("media reference is empty")
@@ -173,10 +281,28 @@ def _resolve_media_path(ref: str, lib: MediaLibrary) -> Path:
     for cand in lib.list_items():
         if cand.get("name") == key or Path(str(cand.get("path") or "")).name == key:
             return Path(cand["path"])
+    for entry in room_media or ():
+        if not isinstance(entry, dict):
+            continue
+        eid = str(entry.get("id") or "").strip()
+        ename = str(entry.get("name") or "").strip()
+        epath = str(entry.get("path") or "").strip()
+        if key in (eid, ename, epath) or (epath and Path(epath).name == key):
+            return _stage_chat_media(entry, lib)
     p = Path(key)
     if p.is_file():
         return p
     raise FileNotFoundError(f"Media item not found: {key}")
+
+
+def _kind_matches(item_kind: str, requested_kind: str) -> bool:
+    req = str(requested_kind or "all").strip().lower()
+    if req in ("", "all"):
+        return True
+    k = str(item_kind or "").strip().lower()
+    if req == "video":
+        return k in ("video", "clip", "render")
+    return k == req
 
 
 def execute_media_tool(
@@ -186,6 +312,7 @@ def execute_media_tool(
     library: MediaLibrary,
     runner: MediaJobRunner,
     room_id: str = "",
+    room_media: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one Media Studio tool locally and return a JSON-serializable result dict."""
     args = dict(arguments or {})
@@ -193,32 +320,54 @@ def execute_media_tool(
     if name not in MEDIA_EDITOR_TOOLS:
         return {"ran": False, "status": "error", "text": f"Unknown media tool: {name}"}
 
+    chat_items = [e for e in (room_media or ()) if isinstance(e, dict)]
+
     try:
         if name == "media_list":
             kind = str(args.get("kind") or "all").strip().lower()
             items = library.list_items(kind=None if kind in ("", "all") else kind)
-            payload = {
-                "library": [
-                    {
-                        "id": it["id"], "name": it["name"], "kind": it["kind"],
-                        "duration": it.get("duration", 0.0), "width": it.get("width", 0),
-                        "height": it.get("height", 0), "size_bytes": it.get("size_bytes", 0),
-                        "qa_passed": it.get("qa_passed"),
-                    }
-                    for it in items
-                ],
-            }
+            listing: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for it in items:
+                iid = str(it.get("id") or "")
+                seen_ids.add(iid)
+                listing.append({
+                    "id": iid, "name": it["name"], "kind": it["kind"],
+                    "duration": it.get("duration", 0.0), "width": it.get("width", 0),
+                    "height": it.get("height", 0), "size_bytes": it.get("size_bytes", 0),
+                    "qa_passed": it.get("qa_passed"),
+                    "source": "library",
+                })
+            for entry in chat_items:
+                eid = str(entry.get("id") or "").strip()
+                if not eid or eid in seen_ids:
+                    continue
+                ekind = str(entry.get("kind") or "video").strip().lower()
+                if not _kind_matches(ekind, kind):
+                    continue
+                seen_ids.add(eid)
+                listing.append({
+                    "id": eid,
+                    "name": str(entry.get("name") or eid),
+                    "kind": ekind,
+                    "mime": str(entry.get("mime") or ""),
+                    "size_bytes": int(entry.get("size_bytes") or 0),
+                    "speaker_name": str(entry.get("speaker_name") or ""),
+                    "ts": str(entry.get("ts") or ""),
+                    "source": "chat",
+                })
+            payload = {"library": listing}
             return {"ran": True, "status": "ok", "text": json.dumps(payload, indent=2)}
 
         if name == "media_probe":
             ref = str(args.get("media_id") or args.get("path") or "").strip()
-            path = _resolve_media_path(ref, library)
+            path = _resolve_media_path(ref, library, chat_items)
             info = probe_media(path, ffmpeg_path=library.ffmpeg_path)
             return {"ran": True, "status": "ok", "text": json.dumps(info, indent=2)}
 
         if name == "video_contact_sheet":
             ref = str(args.get("media_id") or "").strip()
-            src = _resolve_media_path(ref, library)
+            src = _resolve_media_path(ref, library, chat_items)
             out_file = library.work_dir / f"sheet_{src.stem}.jpg"
             contact_sheet(
                 src, out_file,
@@ -239,7 +388,7 @@ def execute_media_tool(
 
         if name == "video_plan_edit":
             ref = str(args.get("media_id") or "").strip()
-            src = _resolve_media_path(ref, library)
+            src = _resolve_media_path(ref, library, chat_items)
             meta = probe_media(src, ffmpeg_path=library.ffmpeg_path)
             style = str(args.get("style") or "generic")
             events = detect_events(src, game=style, modes=("audio", "flash"), ffmpeg_path=library.ffmpeg_path)
@@ -263,7 +412,7 @@ def execute_media_tool(
             ops = args.get("ops") or []
             if not isinstance(ops, list) or not ops:
                 return {"ran": False, "status": "error", "text": "video_edit requires a non-empty 'ops' list."}
-            paths = [_resolve_media_path(str(x), library) for x in raw_inputs]
+            paths = [_resolve_media_path(str(x), library, chat_items) for x in raw_inputs]
             job = runner.submit_video_edit(
                 paths, ops,
                 output_name=str(args.get("output_name") or "edited.mp4"),
@@ -279,8 +428,8 @@ def execute_media_tool(
             raw_inputs = args.get("clips") or args.get("inputs") or ([args["media_id"]] if args.get("media_id") else [])
             if not isinstance(raw_inputs, list) or not raw_inputs:
                 return {"ran": False, "status": "error", "text": "video_auto_edit requires 'clips'."}
-            paths = [_resolve_media_path(str(x), library) for x in raw_inputs]
-            music_path = _resolve_media_path(str(args["music_id"]), library) if args.get("music_id") else None
+            paths = [_resolve_media_path(str(x), library, chat_items) for x in raw_inputs]
+            music_path = _resolve_media_path(str(args["music_id"]), library, chat_items) if args.get("music_id") else None
             job = runner.submit_auto_edit(
                 paths,
                 title=str(args.get("title") or "auto_edit"),
@@ -313,7 +462,7 @@ def execute_media_tool(
 
         if name == "video_qa_check":
             ref = str(args.get("media_id") or "").strip()
-            src = _resolve_media_path(ref, library)
+            src = _resolve_media_path(ref, library, chat_items)
             report = qa_check(src, None, library.work_dir / f"qa_{src.stem}", ffmpeg_path=library.ffmpeg_path)
             return {"ran": True, "status": "ok", "text": json.dumps(report, indent=2)}
 
@@ -321,6 +470,86 @@ def execute_media_tool(
         return {"ran": False, "status": "error", "text": f"{name} failed: {exc}"}
 
     return {"ran": False, "status": "error", "text": f"Unhandled media tool: {name}"}
+
+
+def _collect_room_media_from_context(context: dict, arguments: dict | None = None) -> list[dict[str, Any]]:
+    """Collect chat media metadata + local file paths from a Waerhouse tool context."""
+    store = context.get("store")
+    if store is None or not hasattr(store, "home"):
+        return []
+    room_id = str(context.get("room_id") or "").strip()
+    media_dir = Path(store.home) / "media"
+    if not media_dir.is_dir():
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(media_id: str, extra: dict[str, Any] | None = None) -> None:
+        mid = str(media_id or "").strip()
+        if not mid or mid in seen:
+            return
+        blob = media_dir / mid
+        if not blob.is_file():
+            return
+        meta: dict[str, Any] = {}
+        meta_path = media_dir / f"{mid}.json"
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                pass
+        mime = str((extra or {}).get("mime") or meta.get("mime") or "application/octet-stream")
+        kind = str((extra or {}).get("kind") or "")
+        if not kind or (kind == "image" and mime.startswith("audio")):
+            if mime.startswith("video"):
+                kind = "video"
+            elif mime.startswith("audio"):
+                kind = "audio"
+            else:
+                kind = "image"
+        try:
+            size_bytes = int(meta.get("size") or blob.stat().st_size)
+        except OSError:
+            size_bytes = 0
+        seen.add(mid)
+        out.append({
+            "id": mid,
+            "name": str(meta.get("name") or mid),
+            "kind": kind,
+            "mime": mime,
+            "path": str(blob.resolve()),
+            "size_bytes": size_bytes,
+            "speaker_name": str((extra or {}).get("speaker_name") or ""),
+            "ts": str((extra or {}).get("ts") or ""),
+            "role": str((extra or {}).get("role") or ""),
+            "source": "chat",
+        })
+
+    if room_id and hasattr(store, "room_media"):
+        try:
+            for item in store.room_media(room_id) or ():
+                if isinstance(item, dict):
+                    _add(str(item.get("id") or ""), item)
+        except Exception:
+            pass
+
+    if isinstance(arguments, dict):
+        refs: list[str] = []
+        for k in ("media_id", "music_id"):
+            if arguments.get(k):
+                refs.append(str(arguments[k]))
+        for k in ("inputs", "clips"):
+            vals = arguments.get(k)
+            if isinstance(vals, list):
+                refs.extend(str(v) for v in vals if v)
+        for ref in refs:
+            if "/" not in ref and "\\" not in ref:
+                _add(ref)
+
+    return out
 
 
 def make_waerhouse_proxy_tools(base_url: str, *, timeout_s: float = 30.0) -> tuple[Any, ...]:
@@ -339,10 +568,15 @@ def make_waerhouse_proxy_tools(base_url: str, *, timeout_s: float = 30.0) -> tup
                     status="not_allowed",
                     notice="this agent does not have video editing permission",
                 )
-            payload = json.dumps({
-                "arguments": dict(arguments or {}),
+            args_dict = dict(arguments or {})
+            payload_obj: dict[str, Any] = {
+                "arguments": args_dict,
                 "room_id": str(context.get("room_id") or ""),
-            }).encode("utf-8")
+            }
+            room_media = _collect_room_media_from_context(context, args_dict)
+            if room_media:
+                payload_obj["room_media"] = room_media
+            payload = json.dumps(payload_obj).encode("utf-8")
             req = urllib.request.Request(
                 f"{root_url}/api/v1/media-lib/tools/{tool_name}",
                 data=payload,

@@ -17,7 +17,7 @@ from media_app.config import DEFAULT_HOST, DEFAULT_PORT, MediaStore
 from media_app.ffmpeg import find_ffmpeg
 from media_app.jobs import MediaJobRunner
 from media_app.library import MediaLibrary
-from media_app.tools import execute_media_tool
+from media_app.tools import TOOL_SPECS, execute_media_tool
 
 MOBILE_DIR = Path(__file__).resolve().parent / "mobile_web"
 
@@ -80,6 +80,7 @@ class MediaServer:
         app.router.add_get("/api/v1/media-lib/edls", self._list_edls)
         app.router.add_post("/api/v1/media-lib/edls/{edl_id}/approve", self._approve_edl)
         app.router.add_post("/api/v1/media-lib/edls/{edl_id}/reject", self._reject_edl)
+        app.router.add_get("/api/v1/media-lib/tools", self._list_tools)
         app.router.add_post("/api/v1/media-lib/tools/{tool_name}", self._run_tool)
         app.router.add_get("/mobile/{tail:.*}", self._mobile_asset)
         return app
@@ -200,6 +201,9 @@ class MediaServer:
         self.runner.reject_edl(edl_id)
         return web.json_response({"edl": edl})
 
+    async def _list_tools(self, request: web.Request) -> web.Response:
+        return web.json_response({"tools": TOOL_SPECS})
+
     async def _run_tool(self, request: web.Request) -> web.Response:
         tool_name = request.match_info["tool_name"]
         try:
@@ -208,6 +212,7 @@ class MediaServer:
             body = {}
         arguments = body.get("arguments") if isinstance(body, dict) else {}
         room_id = str(body.get("room_id") or "") if isinstance(body, dict) else ""
+        room_media = body.get("room_media") if isinstance(body, dict) else None
         result = await asyncio.to_thread(
             execute_media_tool,
             tool_name,
@@ -215,6 +220,7 @@ class MediaServer:
             library=self.library,
             runner=self.runner,
             room_id=room_id,
+            room_media=room_media if isinstance(room_media, list) else None,
         )
         return web.json_response(result)
 
