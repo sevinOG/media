@@ -102,14 +102,18 @@ class MediaLibrary:
             return self._make_placeholder_thumb(thumb, f"AUDIO: {media_path.name}")
         try:
             ffmpeg_bin, _ = resolve_ffmpeg_binaries(self.ffmpeg_path)
-            run_ffmpeg([
-                ffmpeg_bin, "-y", "-hide_banner", "-v", "error",
-                "-ss", "0.5", "-i", str(media_path),
-                "-frames:v", "1", "-vf", "scale=480:-2",
-                str(thumb),
-            ], timeout_s=20.0)
-            if thumb.is_file():
-                return thumb
+            for seek_s in ("0.5", "0"):
+                try:
+                    run_ffmpeg([
+                        ffmpeg_bin, "-y", "-hide_banner", "-v", "error",
+                        "-ss", seek_s, "-i", str(media_path),
+                        "-frames:v", "1", "-vf", "scale=480:-2",
+                        str(thumb),
+                    ], timeout_s=20.0)
+                except Exception:
+                    pass
+                if thumb.is_file() and thumb.stat().st_size > 0:
+                    return thumb
         except Exception:
             pass
         return self._make_placeholder_thumb(thumb, media_path.name)
@@ -199,12 +203,19 @@ class MediaLibrary:
                 except OSError:
                     pass
 
-    def list_items(self, *, kind: str = "") -> list[dict[str, Any]]:
+    def list_items(self, *, kind: str = "", room_id: str = "") -> list[dict[str, Any]]:
         with self._lock:
             idx = self._read_index()
             items = list(idx["items"].values())
-        if kind and kind != "all":
-            items = [it for it in items if it.get("kind") == kind]
+        k = str(kind or "").strip().lower()
+        if k and k != "all":
+            if k == "video":
+                items = [it for it in items if str(it.get("kind") or "").lower() in ("video", "clip", "render")]
+            else:
+                items = [it for it in items if str(it.get("kind") or "").lower() == k]
+        rid = str(room_id or "").strip()
+        if rid:
+            items = [it for it in items if str(it.get("source_room_id") or "") == rid]
         items.sort(key=lambda it: float(it.get("created_at") or 0.0), reverse=True)
         return items
 

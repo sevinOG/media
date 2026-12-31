@@ -4,6 +4,19 @@
 import { el } from "/js/dom.js";
 import { state } from "/js/state.js";
 
+const VIDEO_EXT_RE = /.(mp4|webm|mov|mkv|avi|m4v)$/i;
+const AUDIO_EXT_RE = /.(mp3|wav|ogg|m4a|flac)$/i;
+const IMAGE_EXT_RE = /.(jpe?g|png|webp|gif)$/i;
+
+function mediaCategory(item) {
+  const k = String((item && item.kind) || "").toLowerCase();
+  const name = String((item && item.name) || "");
+  if (k === "video" || k === "clip" || k === "render" || VIDEO_EXT_RE.test(name)) return "video";
+  if (k === "audio" || AUDIO_EXT_RE.test(name)) return "audio";
+  if (k === "image" || k === "sheet" || IMAGE_EXT_RE.test(name)) return "image";
+  return "image";
+}
+
 function fmtDur(sec) {
   const s = Math.max(0, Math.round(Number(sec || 0)));
   const m = Math.floor(s / 60);
@@ -16,6 +29,14 @@ function fmtSize(bytes) {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   if (n >= 1024) return `${Math.round(n / 1024)} KB`;
   return `${n} B`;
+}
+
+function authedUrl(path) {
+  const base = (state.serverUrl || "").replace(/\/+$/, "");
+  const full = `${base}${path}`;
+  if (!state.token) return full;
+  const sep = full.includes("?") ? "&" : "?";
+  return `${full}${sep}token=${encodeURIComponent(state.token)}`;
 }
 
 async function apiReq(method, path, body) {
@@ -35,28 +56,16 @@ async function apiReq(method, path, body) {
   return data;
 }
 
-async function fetchBlobUrl(path) {
-  const base = (state.serverUrl || "").replace(/\/+$/, "");
-  const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
-  const res = await fetch(`${base}${path}`, { headers });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
-}
-
 export function mount(parent, ctx) {
   return mountMedia(parent, ctx || {});
 }
 
 export function mountMedia(parent, _ctx) {
   const screen = el("section", { class: "screen media-screen" });
-  const blobUrls = [];
   let alive = true;
   let activeTab = "library";
   let kindFilter = "all";
   let pollTimer = null;
-
-  const trackBlob = (u) => { blobUrls.push(u); return u; };
 
   const fileInput = el("input", { type: "file", accept: "video/*,audio/*,image/*", hidden: true });
   const uploadBtn = el("button", { class: "media-accent-btn", type: "button", text: "+ Upload" });
@@ -109,30 +118,41 @@ export function mountMedia(parent, _ctx) {
   modalRoot.addEventListener("click", (e) => { if (e.target === modalRoot) closeModal(); });
 
   function closeModal() {
+    for (const m of modalRoot.querySelectorAll("video, audio")) {
+      try { m.pause(); m.removeAttribute("src"); m.load(); } catch {}
+    }
     modalRoot.hidden = true;
     modalRoot.replaceChildren();
   }
 
-  async function openPreview(item) {
+  function openPreview(item) {
     const box = el("div", { class: "media-modal" });
     box.append(el("div", { class: "media-modal-title", text: item.name || item.id }));
-    const holder = el("div", { class: "media-meta", text: "Loading preview…" });
-    box.append(holder);
+    const fileUrl = authedUrl(`/api/v1/media-lib/items/${encodeURIComponent(item.id)}/file`);
+    const thumbUrl = authedUrl(`/api/v1/media-lib/items/${encodeURIComponent(item.id)}/thumb`);
+    const cat = mediaCategory(item);
+    let node;
+    if (cat === "video") {
+      node = el("video", {
+        class: "media-preview-el",
+        src: fileUrl,
+        poster: thumbUrl,
+        controls: true,
+        playsinline: true,
+        preload: "metadata",
+      });
+      node.setAttribute("playsinline", "");
+    } else if (cat === "audio") {
+      node = el("audio", { class: "media-preview-el", src: fileUrl, controls: true, preload: "metadata" });
+    } else {
+      node = el("img", { class: "media-preview-el", src: fileUrl, alt: item.name || "" });
+    }
+    box.append(node);
     const closeBtn = el("button", { type: "button", class: "media-subtle-btn", text: "Close" });
     closeBtn.addEventListener("click", closeModal);
     box.append(el("div", { class: "media-actions" }, [closeBtn]));
     modalRoot.replaceChildren(box);
     modalRoot.hidden = false;
-    try {
-      const url = trackBlob(await fetchBlobUrl(`/api/v1/media-lib/items/${encodeURIComponent(item.id)}/file`));
-      let node;
-      if (item.kind === "video") node = el("video", { class: "media-preview-el", src: url, controls: true, playsinline: true });
-      else if (item.kind === "audio") node = el("audio", { class: "media-preview-el", src: url, controls: true });
-      else node = el("img", { class: "media-preview-el", src: url, alt: item.name || "" });
-      holder.replaceWith(node);
-    } catch (err) {
-      holder.textContent = err && err.message ? err.message : "Could not load preview";
-    }
   }
 
   async function loadLibrary() {
@@ -156,10 +176,30 @@ export function mountMedia(parent, _ctx) {
       for (const item of items) {
         const card = el("div", { class: "media-card" });
         const thumb = el("div", { class: "media-thumb" });
-        if (item.kind === "video" || item.kind === "image" || item.kind === "sheet") {
-          fetchBlobUrl(`/api/v1/media-lib/items/${encodeURIComponent(item.id)}/thumb`)
-            .then((u) => { if (alive) thumb.append(el("img", { src: trackBlob(u), alt: item.name || "" })); })
-            .catch(() => {});
+        thumb.style.cursor = "pointer";
+        thumb.addEventListener("click", () => openPreview(item));
+        const cat = mediaCategory(item);
+        const thumbUrl = authedUrl(`/api/v1/media-lib/items/${encodeURIComponent(item.id)}/thumb`);
+        const fileUrl = authedUrl(`/api/v1/media-lib/items/${encodeURIComponent(item.id)}/file`);
+        if (cat === "video" || cat === "image") {
+          const img = el("img", { src: thumbUrl, alt: item.name || "", loading: "lazy" });
+          if (cat === "video") {
+            img.addEventListener("error", () => {
+              if (!alive || !img.isConnected) return;
+              const fallback = el("video", {
+                src: `${fileUrl}#t=0.1`,
+                muted: true,
+                playsinline: true,
+                preload: "metadata",
+              });
+              fallback.muted = true;
+              fallback.setAttribute("playsinline", "");
+              img.replaceWith(fallback);
+            }, { once: true });
+          }
+          thumb.append(img);
+        } else {
+          thumb.append(el("span", { class: "media-pill", text: "AUDIO" }));
         }
         const pills = el("div", { class: "media-pills" }, [
           el("span", { class: "media-pill", text: String(item.kind || "media").toUpperCase() }),
@@ -284,7 +324,6 @@ export function mountMedia(parent, _ctx) {
     destroy() {
       alive = false;
       if (pollTimer) clearInterval(pollTimer);
-      for (const u of blobUrls) { try { URL.revokeObjectURL(u); } catch {} }
     },
   };
 }

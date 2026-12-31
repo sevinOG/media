@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import mimetypes
 import signal
 import sys
 from pathlib import Path
@@ -113,7 +114,11 @@ class MediaServer:
 
     async def _list_items(self, request: web.Request) -> web.Response:
         kind = (request.query.get("kind") or "all").strip().lower()
-        items = self.library.list_items(kind=None if kind in ("", "all") else kind)
+        room_id = (request.query.get("room_id") or "").strip()
+        items = self.library.list_items(
+            kind="" if kind in ("", "all") else kind,
+            room_id=room_id,
+        )
         return web.json_response({"items": items})
 
     async def _upload_item(self, request: web.Request) -> web.Response:
@@ -141,7 +146,11 @@ class MediaServer:
         path = Path(str(item.get("path") or ""))
         if not path.is_file():
             return _json_error(404, "not_found", "Media file missing on disk.")
-        return web.FileResponse(path)
+        ctype, _ = mimetypes.guess_type(path.name)
+        headers = {"Accept-Ranges": "bytes"}
+        if ctype:
+            headers["Content-Type"] = ctype
+        return web.FileResponse(path, headers=headers)
 
     async def _item_thumb(self, request: web.Request) -> web.StreamResponse:
         item_id = request.match_info["item_id"]
@@ -149,11 +158,23 @@ class MediaServer:
         if item is None:
             return _json_error(404, "not_found", "Media item not found.")
         thumb = Path(str(item.get("thumb_path") or ""))
-        if thumb.is_file():
-            return web.FileResponse(thumb)
+        if thumb.is_file() and thumb.stat().st_size > 0:
+            return web.FileResponse(thumb, headers={"Content-Type": "image/jpeg"})
         path = Path(str(item.get("path") or ""))
-        if item.get("kind") in ("image", "sheet") and path.is_file():
-            return web.FileResponse(path)
+        if path.is_file():
+            try:
+                generated = await asyncio.to_thread(
+                    self.library.ensure_thumbnail,
+                    str(item.get("id") or item_id),
+                    path,
+                    kind=str(item.get("kind") or "clip"),
+                )
+                if generated.is_file():
+                    return web.FileResponse(generated, headers={"Content-Type": "image/jpeg"})
+            except Exception:
+                pass
+            if item.get("kind") in ("image", "sheet"):
+                return web.FileResponse(path)
         return _json_error(404, "not_found", "No thumbnail available.")
 
     async def _delete_item(self, request: web.Request) -> web.Response:
